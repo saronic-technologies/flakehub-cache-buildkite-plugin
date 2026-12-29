@@ -116,9 +116,37 @@ push_enabled="${BUILDKITE_PLUGIN_FLAKEHUB_CACHE_PUSH:-true}"
 # cache-read entitlement but no FlakeHub org session (combined-pr-checks-slurm
 # build 99, 2026-09-16). A working session is established, never inferred; the
 # ~1.5s login cost is noise against any real job.
-echo "Logging in to FlakeHub using Buildkite auth method"
-flakehub_login
-echo "Login successful"
+#
+# Exception: login-only mode (push disabled), which is how a multi-agent host
+# runs (one box, many concurrent jobs, no Magic Nix Cache). There the forced
+# login is the whole cost of this hook and determinate-nixd serves the logins
+# of a simultaneous start one after another: 48 s median / 83 s worst per job
+# at 128 concurrent jobs on one host (1.5 s alone). The netrc is host-wide,
+# and without Magic Nix Cache the cache-name lookup that motivated the forced
+# login never runs, so one job logs in under a host lock and the others reuse
+# the session while it is fresh and the cache accepts it.
+if [[ "${push_enabled}" != "true" ]]; then
+  # Unlocked check first, so jobs that find a fresh session do not queue.
+  if login_needed; then
+    exec {flakehub_login_lock}> /tmp/flakehub-login.lock
+    flock "${flakehub_login_lock}"
+    if login_needed; then
+      echo "Logging in to FlakeHub using Buildkite auth method"
+      flakehub_login
+      echo "Login successful"
+    else
+      echo "Another job on this host just logged in to FlakeHub; reusing its session"
+    fi
+    flock -u "${flakehub_login_lock}"
+    exec {flakehub_login_lock}>&-
+  else
+    echo "FlakeHub session on this host is fresh and accepted by the cache; reusing it"
+  fi
+else
+  echo "Logging in to FlakeHub using Buildkite auth method"
+  flakehub_login
+  echo "Login successful"
+fi
 
 # OIDC-minted FlakeHub sessions are short-lived, so keep the login fresh for
 # the whole job. The refresher renews only when the token nears expiry or the
